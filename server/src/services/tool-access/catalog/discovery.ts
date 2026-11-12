@@ -35,6 +35,7 @@ import {
   McpHttpInitializationError,
   mcpHttpRequestInit,
   McpResultCache,
+  mcpProtocolVersionOf,
   mcpToolHeaderParameters,
   negotiateMcpProtocolVersion,
   readMcpHttpResponse,
@@ -106,6 +107,8 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     actor?: ActorInfo,
     workspaceEndpoint?: string,
     unavailableServices: string[] = [],
+    /** `live` skips a fresh cached list: health checks must reach the server. */
+    listOptions: { live?: boolean } = {},
   ): Promise<McpToolDescriptor[]> {
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
@@ -121,7 +124,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       // One credential authority, no child connections or implied service grants.
       const catalogs = await Promise.allSettled(services.map(async (service) => {
         const profile = GOOGLE_WORKSPACE_CONNECTOR_PROFILES[GOOGLE_WORKSPACE_SERVICES[service]];
-        const tools = await remoteTools(connection, headers, actor, profile.serverUrl);
+        const tools = await remoteTools(connection, headers, actor, profile.serverUrl, [], listOptions);
         return tools.map((tool) => ({ ...tool, name: googleWorkspaceToolName(service, tool.name) }))
           .filter((tool) => isGoogleWorkspaceToolGranted(tool.name, scopes));
       }));
@@ -180,7 +183,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     }
     const privateCacheKey = `${eraKey}:${mcpCredentialFingerprint(headers)}`;
     const publicCacheKey = `${eraKey}:public`;
-    if (isModernMcpProtocolVersion(knownMcpProtocolVersion(eraKey)) && !isRailwayConnection(connection)) {
+    if (!listOptions.live && isModernMcpProtocolVersion(knownMcpProtocolVersion(eraKey)) && !isRailwayConnection(connection)) {
       const cached = remoteToolListCache.get(privateCacheKey) ?? remoteToolListCache.get(publicCacheKey);
       if (cached) return structuredClone(cached);
     }
@@ -265,14 +268,25 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       if (!isModernMcpProtocolVersion(protocolVersion) && knownMcpProtocolVersion(eraKey)) return sendToolsList(headers);
       return await negotiate() ?? await listFirstPage();
     };
-    const modern = isModernMcpProtocolVersion(protocolVersion);
-    const sessionRequiredChanged = !modern && usedInitializedSession && connectionConfig?.mcpSessionRequired !== true;
-    const versionChanged = response.ok && savedProtocolVersion !== protocolVersion;
-    if (sessionRequiredChanged || versionChanged) {
+    // Save what the last request actually used. A session request can come
+    // back modern after a refused handshake, and a credential refresh can
+    // negotiate after the first listing.
+    const usedProtocolVersion = () => {
+      const sent = mcpProtocolVersionOf(sessionHeaders);
+      if (isModernMcpProtocolVersion(sent)) return sent;
+      return isModernMcpProtocolVersion(protocolVersion) ? MCP_PROTOCOL_VERSION : protocolVersion;
+    };
+    const saveNegotiation = async () => {
+      const used = usedProtocolVersion();
+      const current = asRecord(connection.config);
+      const sessionRequiredChanged = !isModernMcpProtocolVersion(used) && usedInitializedSession && current.mcpSessionRequired !== true;
+      const versionChanged = response.ok && current.mcpProtocolVersion !== used;
+      if (response.ok) rememberMcpProtocolVersion(eraKey, used);
+      if (!sessionRequiredChanged && !versionChanged) return;
       const nextConfig = {
         ...connection.config,
         ...(sessionRequiredChanged ? { mcpSessionRequired: true } : {}),
-        ...(versionChanged ? { mcpProtocolVersion: protocolVersion } : {}),
+        ...(versionChanged ? { mcpProtocolVersion: used } : {}),
       };
       await db
         .update(toolConnections)
@@ -289,7 +303,8 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         );
       connection.config = nextConfig;
       connection.transportConfig = nextConfig;
-    }
+    };
+    await saveNegotiation();
     if (isInsufficientConnectionScope(response)) {
       await response.body?.cancel().catch(() => undefined);
       throw unprocessable(INSUFFICIENT_CONNECTION_SCOPE_MESSAGE, { code: "oauth_insufficient_scope", connectionId: connection.id });
@@ -346,6 +361,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         }
       }
     }
+    if (response.ok) await saveNegotiation();
     if (!response.ok) {
       if ((response.status === 401 || response.status === 403)
         && connection.authKind === "api_key" && isMemoryConnectorId(connection.config.sourceTemplateKey)) {
@@ -461,7 +477,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       if (!response.ok) throw mcpDiscoveryHttpFailure(response, "Remote MCP catalog page could not be read");
     }
     if (!isRailwayConnection(connection)) {
-      if (modern && cacheHint) {
+      if (isModernMcpProtocolVersion(mcpProtocolVersionOf(sessionHeaders)) && cacheHint) {
         remoteToolListCache.set(cacheHint.scope === "public" ? publicCacheKey : privateCacheKey, structuredClone(descriptors), cacheHint.ttlMs);
       }
       return descriptors;
@@ -554,6 +570,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     credentialHeaders?: Record<string, string>,
     actor?: ActorInfo,
     unavailableServices: string[] = [],
+    listOptions: { live?: boolean } = {},
   ): Promise<McpToolDescriptor[]> {
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
@@ -580,7 +597,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       return [];
     }
     if (connection.transport === "mcp_remote")
-      return remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices);
+      return remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, listOptions);
     if (connection.transport !== "local_stdio") {
       throw unsupportedToolConnectionTransport();
     }

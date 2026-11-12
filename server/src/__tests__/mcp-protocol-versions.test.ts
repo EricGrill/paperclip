@@ -308,6 +308,31 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(sent[0]!.body.params._meta[META_CAPABILITIES].extensions[MCP_APPS_EXTENSION_ID]).toBeTruthy();
   });
 
+  it("reaches the server for a health check even while the tool list is fresh", async () => {
+    const server = modernServer();
+    const { service, connected } = await connect(server.handle, "https://modern-health.example.com/mcp");
+    const lists = () => server.methods().filter((method) => method === "tools/list").length;
+    expect(lists()).toBe(1);
+    await service.refreshCatalog(connected.connectionId, actor);
+    expect(lists()).toBe(1);
+    const health = await service.checkHealth(connected.connectionId, actor);
+    expect(health.connection.healthStatus).toBe("ok");
+    expect(lists()).toBe(2);
+  });
+
+  it("saves the version a refresh actually used when a saved legacy server moved to 2026-07-28", async () => {
+    let modern = false;
+    const legacy = legacyServer();
+    const upgraded = modernServer();
+    const { service, savedConfig, connected } = await connect((url, init) => (modern ? upgraded : legacy).handle(url, init), "https://upgrading-refresh.example.com/mcp");
+    expect(await savedConfig()).toMatchObject({ mcpProtocolVersion: MCP_PROTOCOL_VERSION });
+    modern = true;
+    forgetMcpHttpSessions(connected.connectionId);
+    await service.refreshCatalog(connected.connectionId, actor);
+    expect(upgraded.methods()).toContain("tools/list");
+    expect(await savedConfig()).toMatchObject({ mcpProtocolVersion: MCP_MODERN_PROTOCOL_VERSION });
+  });
+
   it("turns a URL input request into a provider link and answers it on the retry", async () => {
     const server = modernServer();
     const { call } = await connect(server.handle, "https://modern-mrtr.example.com/mcp");

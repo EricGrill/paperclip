@@ -112,6 +112,9 @@ connection, never across connections. Results of retries that carried
 (every legacy server) are not cached, so legacy behavior is unchanged.
 
 Catalog refresh returns a fresh cached tool list without contacting the server.
+Health checks always list live, so an outage or a revoked credential is never
+hidden by a cached list. Catalog refresh saves the version its last successful
+request actually used, including after a credential refresh.
 Nothing is fetched ahead of time, so caching never adds work before an agent's
 first token.
 
