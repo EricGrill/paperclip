@@ -103,6 +103,8 @@ type FixtureOptions = {
   cimd?: boolean;
   /** Advertise a dynamic client registration endpoint. */
   dcr?: boolean;
+  /** RFC 9207: advertise that every authorization response carries `iss`. */
+  issParameterSupported?: boolean;
   /** Serve authorization-server metadata under the RFC 8414 insertion path only. */
   wellKnownStyle?: "rfc8414" | "oidc-suffix";
   /**
@@ -197,6 +199,7 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
     ...(options.notebookAccount ? { revocation_endpoint: `${MCP_ORIGIN}/oauth/revoke` } : {}),
     ...(options.dcr === false ? {} : { registration_endpoint: `${ISSUER}/register` }),
     ...(options.cimd ? { client_id_metadata_document_supported: true } : {}),
+    ...(options.issParameterSupported ? { authorization_response_iss_parameter_supported: true } : {}),
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: options.tokenEndpointAuthMethods ?? ["none"],
     scopes_supported: scopes ?? ["mcp:read", "mcp:write"],
@@ -2213,6 +2216,66 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
 
     // The code was never exchanged.
     expect(fixture.requestsTo("/token")).toHaveLength(0);
+  });
+
+  it("refuses a callback without iss when the authorization server promised one, and accepts the matching iss", async () => {
+    const fixture = installMcpOAuthFixture({ auth: "oauth", issParameterSupported: true });
+    const company = await createCompany(db);
+    const service = toolAccessService(db);
+    const connected = await service.connectGalleryApp(company.id, { link: MCP_URL, name: "Fixture iss required" });
+    const actor = { actorType: "user" as const, actorId: "board-user" };
+
+    const first = await service.startOAuth(company.id, connected.connectionId, { redirectUri: REDIRECT_URI, actor });
+    await expect(service.completeOAuthCallback({
+      state: new URL(first.authorizationUrl).searchParams.get("state")!,
+      code: fixture.issueAuthorizationCode(first.authorizationUrl),
+      redirectUri: REDIRECT_URI,
+      actor,
+    })).rejects.toMatchObject({ status: 400, details: { code: "oauth_issuer_missing" } });
+    expect(fixture.requestsTo("/token")).toHaveLength(0);
+
+    const second = await service.startOAuth(company.id, connected.connectionId, { redirectUri: REDIRECT_URI, actor });
+    const completed = await service.completeOAuthCallback({
+      state: new URL(second.authorizationUrl).searchParams.get("state")!,
+      code: fixture.issueAuthorizationCode(second.authorizationUrl),
+      iss: ISSUER,
+      redirectUri: REDIRECT_URI,
+      actor,
+    });
+    expect(completed.connection.status).not.toBe("draft");
+    expect(fixture.requestsTo("/token")).toHaveLength(1);
+  });
+
+  it("does not act on a provider error whose iss names a different authorization server", async () => {
+    installMcpOAuthFixture({ auth: "oauth" });
+    const company = await createCompany(db);
+    const service = toolAccessService(db);
+    const connected = await service.connectGalleryApp(company.id, { link: MCP_URL, name: "Fixture iss error" });
+    const actor = { actorType: "user" as const, actorId: "board-user" };
+    const start = await service.startOAuth(company.id, connected.connectionId, { redirectUri: REDIRECT_URI, actor });
+    await expect(service.completeOAuthCallback({
+      state: new URL(start.authorizationUrl).searchParams.get("state")!,
+      error: "access_denied",
+      iss: "https://attacker.fixture.test",
+      redirectUri: REDIRECT_URI,
+      actor,
+    })).rejects.toMatchObject({ status: 400, details: { code: "oauth_issuer_mismatch" } });
+  });
+
+  it("registers a localhost callback as a native OAuth client", async () => {
+    const fixture = installMcpOAuthFixture({ auth: "oauth" });
+    const company = await createCompany(db);
+    const service = toolAccessService(db);
+    const connected = await service.connectGalleryApp(company.id, { link: MCP_URL, name: "Fixture local install" });
+    const localRedirect = "http://localhost:3100/api/tools/oauth/callback";
+    await service.startOAuth(company.id, connected.connectionId, {
+      redirectUri: localRedirect,
+      actor: { actorType: "user", actorId: "board-user" },
+    });
+    expect(fixture.requestsTo("/register")[0]!.body).toMatchObject({
+      redirect_uris: [localRedirect],
+      application_type: "native",
+    });
   });
 
   /**
