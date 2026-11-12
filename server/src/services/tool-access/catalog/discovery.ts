@@ -259,6 +259,12 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       response = await sendToolsList(sessionHeaders);
       if (response.status === 404) forgetMcpHttpSessions(connection.id);
     }
+    // After a credential refresh, list in the shape this server needs. A server
+    // whose probe was itself refused for the old credential is probed now.
+    const relistAfterCredentialRefresh = async () => {
+      if (!isModernMcpProtocolVersion(protocolVersion) && knownMcpProtocolVersion(eraKey)) return sendToolsList(headers);
+      return await negotiate() ?? await listFirstPage();
+    };
     const modern = isModernMcpProtocolVersion(protocolVersion);
     const sessionRequiredChanged = !modern && usedInitializedSession && connectionConfig?.mcpSessionRequired !== true;
     const versionChanged = response.ok && savedProtocolVersion !== protocolVersion;
@@ -308,7 +314,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           forceRefresh: true,
         })),
       };
-      response = await sendToolsList(headers);
+      response = await relistAfterCredentialRefresh();
     }
     if (
       response.status === 401 &&
@@ -321,7 +327,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           forceRefresh: true,
         })),
       };
-      response = await sendToolsList(headers);
+      response = await relistAfterCredentialRefresh();
       if (
         response.status === 401 &&
         isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)

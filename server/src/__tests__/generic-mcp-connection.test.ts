@@ -105,6 +105,8 @@ type FixtureOptions = {
   dcr?: boolean;
   /** RFC 9207: advertise that every authorization response carries `iss`. */
   issParameterSupported?: boolean;
+  /** Serve MCP 2026-07-28 only: no handshake, per-request metadata required. */
+  modern?: boolean;
   /** Serve authorization-server metadata under the RFC 8414 insertion path only. */
   wellKnownStyle?: "rfc8414" | "oidc-suffix";
   /**
@@ -226,6 +228,15 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
         if (supplied !== options.requiredHeader.value) return unauthorizedMcpResponse(resourceMetadataUrl);
       }
       const rpc = parsedBody as Record<string, unknown>;
+      if (options.modern) {
+        if (rpc.method === "server/discover") {
+          return jsonResponse({ jsonrpc: "2.0", id: rpc.id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } });
+        }
+        const meta = ((rpc.params as Record<string, unknown> | undefined)?._meta ?? {}) as Record<string, unknown>;
+        if (meta["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28" || headers["mcp-protocol-version"] !== "2026-07-28") {
+          return jsonResponse({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32020, message: "Missing per-request MCP metadata" } }, 400);
+        }
+      }
       if (options.notebookAccount && rpc.method === "initialize") {
         return jsonResponse({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Notebook fixture", version: "1" } } });
       }
@@ -315,6 +326,8 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
     fetchMock,
     requests,
     tokenResponses,
+    /** The provider stops accepting the current access token; refresh still works. */
+    revokeAccessToken() { accessToken = `revoked-${randomUUID()}`; },
     /** Pretend the operator approved the consent screen and got a code back. */
     issueAuthorizationCode(authorizationUrl: string) {
       const parsed = new URL(authorizationUrl);
@@ -2244,6 +2257,27 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     });
     expect(completed.connection.status).not.toBe("draft");
     expect(fixture.requestsTo("/token")).toHaveLength(1);
+  });
+
+  it("lists a 2026-07-28 server again with the refreshed token after the provider revokes the old one", async () => {
+    const fixture = installMcpOAuthFixture({ auth: "oauth", modern: true });
+    const company = await createCompany(db);
+    const service = toolAccessService(db);
+    const connected = await service.connectGalleryApp(company.id, { link: MCP_URL, name: "Fixture modern OAuth" });
+    const actor = { actorType: "user" as const, actorId: "board-user" };
+    const start = await service.startOAuth(company.id, connected.connectionId, { redirectUri: REDIRECT_URI, actor });
+    await service.completeOAuthCallback({
+      state: new URL(start.authorizationUrl).searchParams.get("state")!,
+      code: fixture.issueAuthorizationCode(start.authorizationUrl),
+      redirectUri: REDIRECT_URI,
+      actor,
+    });
+    fixture.revokeAccessToken();
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor);
+    expect(refreshed.catalog.length).toBeGreaterThan(0);
+    const last = fixture.requestsTo("/mcp").at(-1)!;
+    expect(last.headers["mcp-protocol-version"]).toBe("2026-07-28");
+    expect(fixture.requestsTo("/mcp").some((entry) => (entry.body as Record<string, unknown> | null)?.method === "initialize")).toBe(false);
   });
 
   it("does not act on a provider error whose iss names a different authorization server", async () => {
